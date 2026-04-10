@@ -321,22 +321,25 @@ def generate_random_string(length=8):
 @app.on_event("startup")
 def startup_event():
     with SessionLocal() as db:
-        # Check for admin
-        admin = db.query(Doctor).filter(Doctor.role == "admin").first()
+        admin = db.query(Doctor).filter(Doctor.username == "admin").first()
+
         if not admin:
             hashed_pw = get_password_hash("admin123")
+
             new_admin = Doctor(
                 username="admin",
                 hashed_password=hashed_pw,
                 role="admin",
                 name="System Administrator",
                 email="admin@vetkraft.com",
+                phone="9999999999",
+                is_active=True,
                 is_first_login=False
             )
+
             db.add(new_admin)
             db.commit()
-            print("\nADMIN ACCOUNT CREATED: admin / admin123\n")
-
+            print("\n✅ ADMIN ACCOUNT CREATED: admin / admin123\n")
 
 
 @app.post("/token", response_model=Token)
