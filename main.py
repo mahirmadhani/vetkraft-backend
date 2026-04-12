@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Depends, HTTPException, status, File, UploadFile
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import OAuth2PasswordRequestForm
-
+from sqlalchemy import LargeBinary
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy import create_engine, Boolean, Column, ForeignKey, Integer, String, Date, DateTime
@@ -21,13 +21,14 @@ import shutil
 from dotenv import load_dotenv
 
 load_dotenv()
-
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 # ==========================================
 # DATABASE SETUP
 # ==========================================
 SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL")
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
+    pool_pre_ping=True,
     connect_args={"sslmode": "require"}
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -62,7 +63,7 @@ class Doctor(Base):
     __tablename__ = "doctors"
     id = Column(Integer, primary_key=True, index=True)
     username = Column(String, unique=True, index=True)
-    hashed_password = Column(String)
+    hashed_password = Column(String, nullable=False)
     is_first_login = Column(Boolean, default=True)
     role = Column(String, default="doctor") # "admin" or "doctor"
     name = Column(String, nullable=True)
@@ -245,12 +246,19 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
 import bcrypt as _bcrypt
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return _bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
-
+def verify_password(plain_password: str, hashed_password) -> bool:
+    try:
+        return _bcrypt.checkpw(
+            plain_password.encode('utf-8'),
+            hashed_password.encode('utf-8') # ✅ already bytes
+        )
+    except Exception:
+        return False
+    
 def get_password_hash(password: str) -> str:
     salt = _bcrypt.gensalt(rounds=12)
-    return _bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+    hashed = _bcrypt.hashpw(password.encode('utf-8'), salt) 
+    return hashed.decode('utf-8')
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode = data.copy()
@@ -264,22 +272,26 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
 
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
     credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
+        status_code=401,
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+
         username: str = payload.get("sub")
-        role: str = payload.get("role")
         if username is None:
             raise credentials_exception
-        token_data = TokenData(username=username, role=role)
+
     except InvalidTokenError:
         raise credentials_exception
-    user = db.query(Doctor).filter(Doctor.username == token_data.username).first()
+
+    user = db.query(Doctor).filter(Doctor.username == username).first()
+
     if user is None:
         raise credentials_exception
+
     return user
 
 def get_current_admin(current_user: Doctor = Depends(get_current_user)):
@@ -290,7 +302,7 @@ def get_current_admin(current_user: Doctor = Depends(get_current_user)):
 # ==========================================
 # FASTAPI APP & ROUTES
 # ==========================================
-Base.metadata.create_all(bind=engine)
+
 app = FastAPI(title="Vetkraft API")
 
 app.add_middleware(
@@ -320,11 +332,18 @@ def generate_random_string(length=8):
 
 @app.on_event("startup")
 def startup_event():
+    print("🔥 STARTUP RUNNING")
+
+    Base.metadata.create_all(bind=engine)
+    print("🔥 TABLES CREATED")
+
     with SessionLocal() as db:
         admin = db.query(Doctor).filter(Doctor.username == "admin").first()
 
         if not admin:
-            hashed_pw = get_password_hash("admin123")
+            print("🔥 CREATING ADMIN")
+
+            hashed_pw = get_password_hash(ADMIN_PASSWORD)
 
             new_admin = Doctor(
                 username="admin",
@@ -332,15 +351,23 @@ def startup_event():
                 role="admin",
                 name="System Administrator",
                 email="admin@vetkraft.com",
-                phone="9999999999",
-                is_active=True,
-                is_first_login=False
+                is_first_login=True
             )
 
             db.add(new_admin)
             db.commit()
-            print("\n✅ ADMIN ACCOUNT CREATED: admin / admin123\n")
 
+            print("🔥 ADMIN CREATED")
+
+        else:
+            print("🔥 ADMIN EXISTS — CHECKING PASSWORD FORMAT")
+
+            # Fix old broken hashes (one-time repair)
+            if not admin.hashed_password.startswith("$2b$"):
+                print("🔥 FIXING BROKEN PASSWORD")
+
+                admin.hashed_password = get_password_hash(ADMIN_PASSWORD)
+                db.commit()
 
 @app.post("/token", response_model=Token)
 def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
